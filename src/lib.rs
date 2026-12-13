@@ -586,4 +586,31 @@ mod tests {
             "max_down respected"
         );
     }
+
+    /// The crash cap must hold after every step, and the test must actually
+    /// reach it so that it cannot pass vacuously.
+    #[test]
+    fn max_down_holds_every_step() {
+        let max_down = 2;
+        let mut reached = false;
+        for seed in 0..8u64 {
+            let mut s = Sim::new(
+                vec![Echo::default(); 5],
+                seed,
+                Faults {
+                    crash: 500,
+                    restart: 50,
+                    max_down,
+                    ..Faults::NONE
+                },
+            );
+            for _ in 0..300 {
+                s.step();
+                let down = (0..5).filter(|&i| !s.is_up(i)).count();
+                assert!(down <= max_down, "seed {seed}: {down} nodes down");
+                reached |= down == max_down;
+            }
+        }
+        assert!(reached, "the cap was never reached");
+    }
 }
