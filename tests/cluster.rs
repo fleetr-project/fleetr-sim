@@ -63,6 +63,8 @@ struct Store {
 struct Controller {
     /// Persisted: the desired replica count.
     desired: usize,
+    /// Test-only bug: never removes surplus pods.
+    never_scales_down: bool,
 }
 
 #[derive(Clone)]
@@ -163,7 +165,11 @@ impl Controller {
                         .collect();
                 }
                 // Scale down: remove the highest names first.
-                let extra = pods.len() - self.desired;
+                let extra = if self.never_scales_down {
+                    0
+                } else {
+                    pods.len() - self.desired
+                };
                 let mut names: Vec<&String> = pods.iter().map(|p| &p.name).collect();
                 names.sort();
                 return names
@@ -282,16 +288,30 @@ impl Node for Member {
     }
 }
 
-fn cluster(seed: u64, broken_scheduler: bool) -> Sim<Member> {
+/// A deliberate bug injected into one reference actor.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Bug {
+    None,
+    SchedulerWithoutCas,
+    ControllerNeverScalesDown,
+}
+
+fn cluster(seed: u64, bug: Bug) -> Sim<Member> {
     let m = |id, actor| Member { id, actor };
     let mut nodes = vec![
         m(STORE, Actor::Store(Store::default())),
-        m(CTRL, Actor::Controller(Controller { desired: 0 })),
+        m(
+            CTRL,
+            Actor::Controller(Controller {
+                desired: 0,
+                never_scales_down: bug == Bug::ControllerNeverScalesDown,
+            }),
+        ),
         m(SCHED_A, Actor::Scheduler(Scheduler { broken: false })),
         m(
             SCHED_B,
             Actor::Scheduler(Scheduler {
-                broken: broken_scheduler,
+                broken: bug == Bug::SchedulerWithoutCas,
             }),
         ),
     ];
@@ -385,8 +405,8 @@ fn converged(sim: &Sim<Member>, desired: usize) -> Result<(), String> {
 
 /// Runs the workload under chaos with `safety` checked every step, then heals
 /// and checks convergence. Returns the sim plus the final desired count.
-fn scenario(seed: u64, broken_scheduler: bool) -> Result<Sim<Member>, Violation> {
-    let mut sim = cluster(seed, broken_scheduler);
+fn scenario(seed: u64, bug: Bug) -> Result<Sim<Member>, Violation> {
+    let mut sim = cluster(seed, bug);
     let mut desired = 0;
     for _ in 0..8 {
         let n = 1 + sim.rng().below(6) as usize;
@@ -416,7 +436,7 @@ fn scenario(seed: u64, broken_scheduler: bool) -> Result<Sim<Member>, Violation>
 fn control_loop_is_safe_and_converges_under_chaos() {
     let mut total = fleetr_sim::Stats::default();
     for seed in 0..150 {
-        let sim = scenario(seed, false).unwrap_or_else(|v| panic!("{v}"));
+        let sim = scenario(seed, Bug::None).unwrap_or_else(|v| panic!("{v}"));
         let s = sim.stats();
         assert!(s.delivered > 0 && s.dropped > 0, "seed {seed}: {s:?}");
         total.duplicated += s.duplicated;
@@ -433,7 +453,11 @@ fn control_loop_is_safe_and_converges_under_chaos() {
 #[test]
 fn a_scheduler_without_compare_and_swap_is_caught_and_replays() {
     let failing: Vec<(u64, Violation)> = (0..100)
-        .filter_map(|seed| scenario(seed, true).err().map(|v| (seed, v)))
+        .filter_map(|seed| {
+            scenario(seed, Bug::SchedulerWithoutCas)
+                .err()
+                .map(|v| (seed, v))
+        })
         .collect();
     assert!(
         !failing.is_empty(),
@@ -441,19 +465,42 @@ fn a_scheduler_without_compare_and_swap_is_caught_and_replays() {
     );
     let (seed, v) = &failing[0];
     assert_eq!(v.seed, *seed);
-    assert!(
-        v.message.contains("at once") || v.message.contains("did not converge"),
-        "{v}"
-    );
+    assert!(v.message.contains("at once"), "{v}");
     // Replay: the same seed gives the identical violation, trace included.
-    assert_eq!(scenario(*seed, true).err().expect("must fail again"), *v);
+    assert_eq!(
+        scenario(*seed, Bug::SchedulerWithoutCas)
+            .err()
+            .expect("must fail again"),
+        *v
+    );
     // And the same seed with a correct scheduler is clean.
-    assert!(scenario(*seed, false).is_ok());
+    assert!(scenario(*seed, Bug::None).is_ok());
 }
 
 #[test]
 fn scenario_replays_by_seed() {
-    let a = scenario(3, false).unwrap();
-    let b = scenario(3, false).unwrap();
+    let a = scenario(3, Bug::None).unwrap();
+    let b = scenario(3, Bug::None).unwrap();
     assert_eq!(a.trace(), b.trace());
+}
+
+/// Without scale-down the safety checks stay quiet: only the convergence check
+/// can catch this bug, so this test pins that checker.
+#[test]
+fn a_controller_that_never_scales_down_fails_convergence_and_replays() {
+    let bug = Bug::ControllerNeverScalesDown;
+    let failing: Vec<(u64, Violation)> = (0..100)
+        .filter_map(|seed| scenario(seed, bug).err().map(|v| (seed, v)))
+        .collect();
+    assert!(
+        !failing.is_empty(),
+        "convergence check missed the bug in 100 seeds"
+    );
+    for (seed, v) in &failing {
+        assert_eq!(v.seed, *seed);
+        assert!(v.message.starts_with("did not converge"), "{v}");
+    }
+    let (seed, v) = &failing[0];
+    assert_eq!(scenario(*seed, bug).err().as_ref(), Some(v));
+    assert!(scenario(*seed, Bug::None).is_ok());
 }
