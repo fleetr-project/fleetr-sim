@@ -66,6 +66,14 @@ pub trait Node {
     /// node crashes; the returned node takes over at restart, so volatile
     /// state is lost.
     fn recover(&self) -> Self;
+
+    /// A label for the role this node plays, for multi-role clusters (for
+    /// example `"store"`, `"controller"`, `"scheduler"`, `"agent"`). It is
+    /// only used to look nodes up with [`Sim::ids_with_role`]; the simulator
+    /// never behaves differently per role.
+    fn role(&self) -> &'static str {
+        "node"
+    }
 }
 
 /// Per-step fault probabilities in permille, plus the delay bound.
@@ -160,6 +168,38 @@ pub struct Stats {
     pub restarts: u64,
 }
 
+/// An invariant failure found by [`Sim::run_checked`]. Its `Display` form has
+/// everything needed to replay the run: the seed, the virtual time and the
+/// last events before the failure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Violation {
+    pub seed: u64,
+    pub at: Time,
+    pub message: String,
+    /// The last [`Violation::TAIL`] trace events up to the failure.
+    pub trace_tail: Vec<(Time, Event)>,
+}
+
+impl Violation {
+    /// How many trailing trace events a violation carries.
+    pub const TAIL: usize = 30;
+}
+
+impl std::fmt::Display for Violation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(
+            f,
+            "invariant violated at t={} (replay with seed {}): {}",
+            self.at, self.seed, self.message
+        )?;
+        writeln!(f, "last {} events:", self.trace_tail.len())?;
+        for (t, e) in &self.trace_tail {
+            writeln!(f, "  t={t} {e:?}")?;
+        }
+        Ok(())
+    }
+}
+
 struct InFlight<M> {
     at: Time,
     seq: u64,
@@ -175,6 +215,7 @@ pub struct Sim<N: Node> {
     /// Partition side per node; messages cross only between equal sides.
     side: Vec<bool>,
     now: Time,
+    seed: u64,
     seq: u64,
     /// Highest seq delivered so far, to count reorderings.
     last_seq: u64,
@@ -194,6 +235,7 @@ impl<N: Node> Sim<N> {
             up: vec![true; n],
             side: vec![false; n],
             now: 0,
+            seed,
             seq: 0,
             last_seq: 0,
             net: Vec::new(),
@@ -204,6 +246,16 @@ impl<N: Node> Sim<N> {
         }
     }
 
+    /// The seed this run was created with.
+    pub fn seed(&self) -> u64 {
+        self.seed
+    }
+    /// Ids of the nodes whose [`Node::role`] equals `role`, in id order.
+    pub fn ids_with_role(&self, role: &str) -> Vec<NodeId> {
+        (0..self.nodes.len())
+            .filter(|&i| self.nodes[i].role() == role)
+            .collect()
+    }
     pub fn now(&self) -> Time {
         self.now
     }
@@ -361,6 +413,28 @@ impl<N: Node> Sim<N> {
         for _ in 0..ticks {
             self.step();
         }
+    }
+
+    /// Runs up to `ticks` steps and calls `check` after every step. The first
+    /// `Err` stops the run and becomes a [`Violation`] carrying the seed, the
+    /// time and the trace tail, so the failure replays from the seed alone.
+    pub fn run_checked<F>(&mut self, ticks: u64, mut check: F) -> Result<(), Violation>
+    where
+        F: FnMut(&Sim<N>) -> Result<(), String>,
+    {
+        for _ in 0..ticks {
+            self.step();
+            if let Err(message) = check(self) {
+                let from = self.trace.len().saturating_sub(Violation::TAIL);
+                return Err(Violation {
+                    seed: self.seed,
+                    at: self.now,
+                    message,
+                    trace_tail: self.trace[from..].to_vec(),
+                });
+            }
+        }
+        Ok(())
     }
 
     fn send(&mut self, from: NodeId, out: Vec<(NodeId, N::Msg)>) {
@@ -540,6 +614,67 @@ mod tests {
         s.restart(2);
         s.step();
         assert_eq!(s.node(2).ticks, 1);
+    }
+
+    #[test]
+    fn run_checked_reports_first_failure_with_seed_and_tail() {
+        let mut s = sim(Faults::CHAOS, 11);
+        let r = s.run_checked(100, |s| {
+            if s.now() == 7 {
+                Err("boom".to_string())
+            } else {
+                Ok(())
+            }
+        });
+        let v = r.unwrap_err();
+        assert_eq!((v.seed, v.at, v.message.as_str()), (11, 7, "boom"));
+        assert_eq!(s.now(), 7, "the run stops at the failing step");
+        assert!(v.trace_tail.len() <= Violation::TAIL);
+        let text = v.to_string();
+        assert!(text.contains("seed 11") && text.contains("boom"), "{text}");
+        assert!(sim(Faults::NONE, 1).run_checked(5, |_| Ok(())).is_ok());
+    }
+
+    #[test]
+    fn violation_replays_from_the_seed() {
+        let go = |seed| {
+            let mut s = sim(Faults::CHAOS, seed);
+            s.run_checked(300, |s| {
+                if s.stats().crashes >= 1 {
+                    Err("a crash".to_string())
+                } else {
+                    Ok(())
+                }
+            })
+        };
+        let (seed, a) = (0..50)
+            .find_map(|seed| go(seed).err().map(|v| (seed, v)))
+            .expect("some seed crashes a node within 300 ticks");
+        assert_eq!(a.seed, seed);
+        assert_eq!(Some(a), go(seed).err());
+    }
+
+    #[test]
+    fn roles_are_looked_up_by_label() {
+        struct Tagged(&'static str);
+        impl Node for Tagged {
+            type Msg = ();
+            type Cmd = ();
+            fn handle(&mut self, _: Time, _: Input<(), ()>) -> Vec<(NodeId, ())> {
+                vec![]
+            }
+            fn recover(&self) -> Self {
+                Tagged(self.0)
+            }
+            fn role(&self) -> &'static str {
+                self.0
+            }
+        }
+        let s = Sim::new(vec![Tagged("a"), Tagged("b"), Tagged("a")], 1, Faults::NONE);
+        assert_eq!(s.ids_with_role("a"), vec![0, 2]);
+        assert_eq!(s.ids_with_role("b"), vec![1]);
+        assert!(s.ids_with_role("c").is_empty());
+        assert_eq!(sim(Faults::NONE, 1).ids_with_role("node"), vec![0, 1, 2]);
     }
 
     #[test]
