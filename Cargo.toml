@@ -4,3 +4,6 @@ version = "0.0.0"
 edition = "2021"
 description = "Deterministic simulator and fault-injection harness (seeded PRNG, virtual clock, drop/delay/reorder/partition/crash)."
 publish = false
+
+[dev-dependencies]
+fleetr-raft = { git = "https://github.com/fleetr-project/fleetr-raft", branch = "main" }
