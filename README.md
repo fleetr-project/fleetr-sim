@@ -27,10 +27,23 @@ sim.run(1000);         // advance the virtual clock
 ```
 
 - `Input`: `Message { from, msg }`, `Tick` (one per virtual tick per live node), `Command(cmd)`.
-- `Faults` (permille per step): `drop`, `duplicate`, `max_delay` (delivery after `1..=1+max_delay` ticks, so messages reorder), `partition` / `heal` (random two-way split), `crash` / `restart` (capped by `max_down`). `Faults::NONE` and `Faults::CHAOS` are presets; `sim.faults` can change between steps.
-- Manual faults: `crash(id)` (replaces the node with `recover()`), `restart(id)`, `partition(&group)`, `heal()`.
-- Determinism: all randomness comes from one seeded `Rng`; use `sim.rng()` for workload choices so they replay too. `sim.trace()` records every send, delivery, drop, duplicate, command, crash, restart and partition; the same seed and inputs give an equal trace.
-- `sim.stats()` counts delivered, dropped, duplicated, reordered messages, partitions, crashes and restarts, so tests can assert faults actually happened.
+- `Faults` (permille per step): `drop`, `duplicate`, `max_delay` (delivery after `1..=1+max_delay` ticks, so messages reorder), `partition` / `heal` (random two-way split), `crash` / `restart` (capped by `max_down`), `torn` (a crash lands mid-persist; see below). `Faults::NONE` and `Faults::CHAOS` are presets; `sim.faults` can change between steps.
+- Manual faults: `crash(id)` (replaces the node with `recover()`), `crash_torn(id)`, `restart(id)`, `partition(&group)`, `heal()`.
+- Determinism: all randomness comes from one seeded `Rng`; use `sim.rng()` for workload choices so they replay too. `sim.trace()` records every send, delivery, drop, duplicate, command, crash, torn crash, restart and partition; the same seed and inputs give an equal trace.
+- `sim.stats()` counts delivered, dropped, duplicated, reordered messages, partitions, crashes, torn crashes and restarts, so tests can assert faults actually happened.
+
+## Torn writes
+
+A clean crash stops between handled inputs, so every persist is durable. A torn-write crash lands mid-persist: only a prefix of the node's last persist batch reached disk, possibly empty, possibly with its last record truncated. Earlier batches are already durable and are never shortened (no lost fsync, no bit flips).
+
+A node opts in with two defaulted `Node` methods:
+
+- `last_persist_record_lens()` — byte lengths of the records in the most recent persist batch (the writes from the last handled input). Empty by default.
+- `recover_torn(tear)` — rebuild from durable state plus the surviving prefix. `tear: TornWrite` says how many whole records survived (`keep_records`) and how many bytes of the next record are on disk truncated (`partial_bytes`); discarding that partial tail is the node's own framing contract. The default ignores the tear and calls `recover()`.
+
+The simulator draws the surviving byte prefix uniformly from `0..=batch_bytes` on the seeded `Rng`, records it as `Event::TornCrash`, and counts it in `Stats::torn_crashes`. Enable it per workload with `Faults { torn: 500, ..Faults::CHAOS }` (permille of crashes that are torn) or manually with `crash_torn(id)`. Both presets keep `torn: 0`, and a disabled torn fault consumes no randomness, so existing seeded runs are byte-identical until a workload opts in.
+
+Exact follow-up for the consumer in fleetr-raft (companion Issue to be filed there; this crate does not edit that repo): in `fleetr-raft/tests/sim.rs`, have `Host` remember the persist batch of its last `Output` (snapshot, hard state and entries, in the order `process` applies them, each with a record byte length), implement `last_persist_record_lens` from it and `recover_torn` by applying only the surviving prefix of that batch to the pre-batch `Disk` (discarding a partial tail record) before `Node::restore`; run the safety scenarios with `Faults { torn: <rate>, .. }`, assert `stats.torn_crashes > 0`, and delete the `shortcut:` comment about atomic `Output` persistence. Hypothesis: Raft safety holds under torn writes because a torn batch is a prefix of a batch the host contract already allows to be lost entirely; verify with that scenario over many seeds.
 
 Example: `tests/counter.rs` runs a replicated grow-only counter under chaos over 200 seeds and checks convergence.
 

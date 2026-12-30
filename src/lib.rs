@@ -2,9 +2,10 @@
 //!
 //! Any sans-IO state machine that implements [`Node`] can be run as an
 //! N-node cluster on a virtual clock. Every random choice (message delay,
-//! drop, duplicate, partition, crash, restart) comes from one seeded
-//! [`Rng`], so a seed reproduces a run exactly, and the recorded [`trace`]
-//! of one run equals the trace of any rerun with the same seed and inputs.
+//! drop, duplicate, partition, crash, restart, torn write) comes from one
+//! seeded [`Rng`], so a seed reproduces a run exactly, and the recorded
+//! [`trace`] of one run equals the trace of any rerun with the same seed
+//! and inputs.
 //!
 //! [`trace`]: Sim::trace
 
@@ -67,12 +68,82 @@ pub trait Node {
     /// state is lost.
     fn recover(&self) -> Self;
 
+    /// Byte lengths of the records in the most recent persist batch: the
+    /// writes from the last handled input that a crash could still tear.
+    /// Records persisted by earlier inputs are durable and must not be
+    /// listed, so a torn write can only shorten this batch, never lose an
+    /// earlier fsync. Empty (the default) means the node models no
+    /// in-flight persist, and a torn crash then behaves like a clean one.
+    fn last_persist_record_lens(&self) -> Vec<usize> {
+        Vec::new()
+    }
+
+    /// Builds a fresh node after a crash that landed mid-persist: only a
+    /// prefix of the batch named by [`Node::last_persist_record_lens`]
+    /// reached disk, as described by `tear` (see [`TornWrite`]). The
+    /// partial tail record, if any, is on disk truncated; whether recovery
+    /// discards it (the usual checksum/length framing) is the node's own
+    /// contract, exactly as on a real disk. The default ignores the tear
+    /// and recovers cleanly, so existing nodes keep their behavior until
+    /// they opt in.
+    fn recover_torn(&self, _tear: TornWrite) -> Self
+    where
+        Self: Sized,
+    {
+        self.recover()
+    }
+
     /// A label for the role this node plays, for multi-role clusters (for
     /// example `"store"`, `"controller"`, `"scheduler"`, `"agent"`). It is
     /// only used to look nodes up with [`Sim::ids_with_role`]; the simulator
     /// never behaves differently per role.
     fn role(&self) -> &'static str {
         "node"
+    }
+}
+
+/// How much of a persist batch survived a torn write: the first
+/// `keep_records` records of the batch are whole on disk, followed by
+/// `partial_bytes` bytes of the next record (zero when the tear landed
+/// exactly on a record boundary or the whole batch survived). Everything
+/// after that never reached disk. The surviving bytes are therefore always
+/// a prefix of the attempted batch, possibly empty, possibly with its last
+/// record truncated; earlier, already-durable records are untouched.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TornWrite {
+    /// Whole records of the batch that reached disk.
+    pub keep_records: usize,
+    /// Bytes of the next record that reached disk, truncated mid-record.
+    pub partial_bytes: usize,
+}
+
+impl TornWrite {
+    /// The tear that keeps a `bytes`-long prefix of a batch whose records
+    /// have lengths `record_lens`. `bytes` past the end of the batch clamps
+    /// to the whole batch surviving.
+    pub fn from_byte_prefix(record_lens: &[usize], bytes: usize) -> Self {
+        let mut rest = bytes;
+        for (i, &len) in record_lens.iter().enumerate() {
+            if rest < len {
+                return TornWrite {
+                    keep_records: i,
+                    partial_bytes: rest,
+                };
+            }
+            rest -= len;
+        }
+        TornWrite {
+            keep_records: record_lens.len(),
+            partial_bytes: 0,
+        }
+    }
+
+    /// Bytes of the batch that reached disk, given its record lengths.
+    pub fn surviving_bytes(&self, record_lens: &[usize]) -> usize {
+        record_lens[..self.keep_records.min(record_lens.len())]
+            .iter()
+            .sum::<usize>()
+            + self.partial_bytes
     }
 }
 
@@ -92,6 +163,14 @@ pub struct Faults {
     pub heal: u32,
     /// A random live node crashes (only while fewer than `max_down` are down).
     pub crash: u32,
+    /// A crash is a torn write: it lands mid-persist, so only a prefix of
+    /// the node's last persist batch survives (see [`TornWrite`] and
+    /// [`Node::recover_torn`]). Zero (both presets) disables torn writes
+    /// entirely and consumes no randomness, so a run with `torn: 0` is
+    /// byte-identical to one from before torn writes existed; a workload
+    /// enables them explicitly, e.g. `Faults { torn: 500, ..Faults::CHAOS }`,
+    /// once its nodes implement `recover_torn`.
+    pub torn: u32,
     /// A random crashed node restarts.
     pub restart: u32,
     /// Cap on simultaneously crashed nodes, e.g. a minority.
@@ -106,6 +185,7 @@ impl Faults {
         partition: 0,
         heal: 0,
         crash: 0,
+        torn: 0,
         restart: 0,
         max_down: 0,
     };
@@ -116,6 +196,7 @@ impl Faults {
         partition: 20,
         heal: 100,
         crash: 10,
+        torn: 0,
         restart: 100,
         max_down: 1,
     };
@@ -151,6 +232,12 @@ pub enum Event {
         cmd: String,
     },
     Crash(NodeId),
+    /// A crash that landed mid-persist; `tear` is the surviving prefix of
+    /// the node's last persist batch.
+    TornCrash {
+        node: NodeId,
+        tear: TornWrite,
+    },
     Restart(NodeId),
     Partition(Vec<NodeId>),
     Heal,
@@ -165,6 +252,8 @@ pub struct Stats {
     pub reordered: u64,
     pub partitions: u64,
     pub crashes: u64,
+    /// Crashes that were torn writes (a subset of `crashes`).
+    pub torn_crashes: u64,
     pub restarts: u64,
 }
 
@@ -298,6 +387,8 @@ impl<N: Node> Sim<N> {
         true
     }
 
+    /// Clean crash: the node is replaced by [`Node::recover`], as if it
+    /// stopped between handled inputs with every persist durable.
     pub fn crash(&mut self, id: NodeId) {
         if self.up[id] {
             self.up[id] = false;
@@ -305,6 +396,26 @@ impl<N: Node> Sim<N> {
             self.stats.crashes += 1;
             self.record(Event::Crash(id));
         }
+    }
+    /// Torn-write crash: the crash lands mid-persist, so the node is
+    /// replaced by [`Node::recover_torn`] with a tear drawn from the seeded
+    /// [`Rng`] — a byte prefix of its last persist batch, uniform over
+    /// `0..=batch_bytes`, so the same seed tears at the same point. The
+    /// tear is recorded as [`Event::TornCrash`] and counted in
+    /// [`Stats::torn_crashes`] (and in `crashes`).
+    pub fn crash_torn(&mut self, id: NodeId) {
+        if !self.up[id] {
+            return;
+        }
+        let lens = self.nodes[id].last_persist_record_lens();
+        let total: usize = lens.iter().sum();
+        let bytes = self.rng.below(total as u64 + 1) as usize;
+        let tear = TornWrite::from_byte_prefix(&lens, bytes);
+        self.up[id] = false;
+        self.nodes[id] = self.nodes[id].recover_torn(tear);
+        self.stats.crashes += 1;
+        self.stats.torn_crashes += 1;
+        self.record(Event::TornCrash { node: id, tear });
     }
     pub fn restart(&mut self, id: NodeId) {
         if !self.up[id] {
@@ -352,7 +463,13 @@ impl<N: Node> Sim<N> {
         let down = self.up.iter().filter(|u| !**u).count();
         if down < f.max_down && self.rng.chance(f.crash) {
             let id = self.rng.below(n) as NodeId;
-            self.crash(id);
+            // With torn writes disabled this draws nothing, keeping the
+            // run byte-identical to a clean-crash-only harness.
+            if f.torn > 0 && self.rng.chance(f.torn) {
+                self.crash_torn(id);
+            } else {
+                self.crash(id);
+            }
         }
         if down > 0 && self.rng.chance(f.restart) {
             let id = self.rng.below(n) as NodeId;
@@ -747,5 +864,268 @@ mod tests {
             }
         }
         assert!(reached, "the cap was never reached");
+    }
+
+    /// Persists each command as a batch of three 4-byte records
+    /// `[v, v + 1000, v + 2000]`. The previous batch becomes durable when
+    /// the next command arrives; only the latest batch can tear. Recovery
+    /// discards a truncated tail record, as length/checksum framing would.
+    #[derive(Clone, Default)]
+    struct Ledger {
+        durable: Vec<u32>,
+        batch: Vec<u32>,
+    }
+
+    impl Ledger {
+        fn log(&self) -> Vec<u32> {
+            self.durable.iter().chain(&self.batch).copied().collect()
+        }
+    }
+
+    impl Node for Ledger {
+        type Msg = ();
+        type Cmd = u32;
+        fn handle(&mut self, _now: Time, input: Input<(), u32>) -> Vec<(NodeId, ())> {
+            if let Input::Command(v) = input {
+                self.durable.append(&mut self.batch);
+                self.batch = vec![v, v + 1000, v + 2000];
+            }
+            vec![]
+        }
+        fn recover(&self) -> Self {
+            Ledger {
+                durable: self.log(),
+                batch: Vec::new(),
+            }
+        }
+        fn last_persist_record_lens(&self) -> Vec<usize> {
+            vec![4; self.batch.len()]
+        }
+        fn recover_torn(&self, tear: TornWrite) -> Self {
+            assert!(tear.keep_records <= self.batch.len(), "tear past batch");
+            assert!(
+                tear.partial_bytes < 4
+                    || (tear.keep_records == self.batch.len() && tear.partial_bytes == 0),
+                "partial record must be truncated, got {tear:?}"
+            );
+            let mut durable = self.durable.clone();
+            durable.extend_from_slice(&self.batch[..tear.keep_records]);
+            Ledger {
+                durable,
+                batch: Vec::new(),
+            }
+        }
+    }
+
+    #[test]
+    fn torn_write_from_byte_prefix_boundaries() {
+        let lens = [4, 4, 4];
+        let cases = [
+            (
+                0,
+                TornWrite {
+                    keep_records: 0,
+                    partial_bytes: 0,
+                },
+            ),
+            (
+                3,
+                TornWrite {
+                    keep_records: 0,
+                    partial_bytes: 3,
+                },
+            ),
+            (
+                4,
+                TornWrite {
+                    keep_records: 1,
+                    partial_bytes: 0,
+                },
+            ),
+            (
+                5,
+                TornWrite {
+                    keep_records: 1,
+                    partial_bytes: 1,
+                },
+            ),
+            (
+                11,
+                TornWrite {
+                    keep_records: 2,
+                    partial_bytes: 3,
+                },
+            ),
+            (
+                12,
+                TornWrite {
+                    keep_records: 3,
+                    partial_bytes: 0,
+                },
+            ),
+            (
+                99,
+                TornWrite {
+                    keep_records: 3,
+                    partial_bytes: 0,
+                },
+            ),
+        ];
+        for (bytes, want) in cases {
+            let tear = TornWrite::from_byte_prefix(&lens, bytes);
+            assert_eq!(tear, want, "bytes={bytes}");
+            assert_eq!(tear.surviving_bytes(&lens), bytes.min(12));
+        }
+        assert_eq!(TornWrite::from_byte_prefix(&[], 7), TornWrite::default());
+    }
+
+    /// Over many seeds a torn crash keeps a prefix of the last batch
+    /// (empty and whole included, tail record sometimes truncated) and
+    /// never touches the durable batch before it.
+    #[test]
+    fn torn_crash_keeps_only_a_prefix_of_the_last_batch() {
+        let mut keeps = BTreeSet::new();
+        let mut saw_partial = false;
+        for seed in 0..200u64 {
+            let mut s = Sim::new(vec![Ledger::default()], seed, Faults::NONE);
+            s.command(0, 1);
+            s.command(0, 7);
+            s.crash_torn(0);
+            let log = s.node(0).log();
+            assert_eq!(
+                &log[..3],
+                [1, 1001, 2001],
+                "seed {seed}: durable prefix lost"
+            );
+            let tail = &log[3..];
+            assert_eq!(
+                tail,
+                &[7, 1007, 2007][..tail.len()],
+                "seed {seed}: not a prefix"
+            );
+            assert_eq!((s.stats().crashes, s.stats().torn_crashes), (1, 1));
+            match s.trace().last() {
+                Some((_, Event::TornCrash { node: 0, tear })) => {
+                    assert_eq!(tear.keep_records, tail.len(), "seed {seed}");
+                    keeps.insert(tear.keep_records);
+                    saw_partial |= tear.partial_bytes > 0;
+                }
+                other => panic!("seed {seed}: last event {other:?}"),
+            }
+        }
+        assert_eq!(
+            keeps,
+            BTreeSet::from([0, 1, 2, 3]),
+            "every prefix length occurs"
+        );
+        assert!(saw_partial, "some tear truncates the tail record");
+    }
+
+    /// At a 100% torn rate under chaos, every node's log stays a sequence
+    /// of per-batch prefixes, all crashes are torn, and the same seed
+    /// reproduces the same tear points (equal traces).
+    #[test]
+    fn torn_chaos_is_prefix_only_and_replays_by_seed() {
+        let run = |seed| {
+            let mut s = Sim::new(
+                vec![Ledger::default(); 3],
+                seed,
+                Faults {
+                    crash: 300,
+                    torn: 1000,
+                    restart: 300,
+                    max_down: 2,
+                    ..Faults::CHAOS
+                },
+            );
+            for t in 0..300u32 {
+                s.command((t % 3) as NodeId, t);
+                s.step();
+                for node in s.nodes() {
+                    // Group by batch base: offsets must be 0,1,.. in order
+                    // (a prefix) and bases strictly increase.
+                    let mut prev: Option<(u32, u32)> = None;
+                    for x in node.log() {
+                        let (base, off) = (x % 1000, x / 1000);
+                        match prev {
+                            Some((b, o)) if b == base => {
+                                assert_eq!(off, o + 1, "seed {seed}: gap inside a batch")
+                            }
+                            Some((b, _)) => {
+                                assert!(base > b && off == 0, "seed {seed}: batch out of order")
+                            }
+                            None => assert_eq!(off, 0, "seed {seed}: first record not a head"),
+                        }
+                        prev = Some((base, off));
+                    }
+                }
+            }
+            s
+        };
+        let a = run(9);
+        assert!(a.stats().crashes > 0, "crashes happened: {:?}", a.stats());
+        assert_eq!(
+            a.stats().torn_crashes,
+            a.stats().crashes,
+            "every crash torn"
+        );
+        assert_eq!(a.trace(), run(9).trace(), "same seed, same tear points");
+        assert_ne!(a.trace(), run(10).trace());
+    }
+
+    /// A node that does not opt in recovers from a torn crash exactly as
+    /// from a clean one; the tear is still recorded and counted.
+    #[test]
+    fn torn_crash_without_opt_in_recovers_cleanly() {
+        let mut s = sim(Faults::NONE, 1);
+        s.run(3);
+        s.crash_torn(2);
+        assert_eq!(s.node(2).ticks, 0);
+        assert_eq!((s.stats().crashes, s.stats().torn_crashes), (1, 1));
+        assert!(matches!(
+            s.trace().last(),
+            Some((_, Event::TornCrash { node: 2, tear })) if *tear == TornWrite::default()
+        ));
+    }
+
+    /// With torn writes disabled (both presets), a fixed seed produces the
+    /// exact trace recorded before torn writes existed: length, FNV-1a
+    /// hash of its Debug form, and stats all pinned.
+    #[test]
+    fn torn_disabled_trace_is_byte_identical_to_before() {
+        let mut s = sim(
+            Faults {
+                max_down: 2,
+                ..Faults::CHAOS
+            },
+            42,
+        );
+        assert_eq!(s.faults.torn, 0);
+        for t in 0..200u32 {
+            let from = s.rng().below(3) as NodeId;
+            s.command(from, ((from + 1) % 3, t));
+            s.step();
+        }
+        let dbg = format!("{:?}", s.trace());
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in dbg.bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        assert_eq!(s.trace().len(), 405);
+        assert_eq!(hash, 0xcab8_66d6_efc3_2fcd);
+        let st = s.stats();
+        assert_eq!(
+            (
+                st.delivered,
+                st.dropped,
+                st.duplicated,
+                st.reordered,
+                st.crashes,
+                st.restarts
+            ),
+            (43, 90, 7, 10, 3, 2)
+        );
+        assert_eq!(st.torn_crashes, 0);
     }
 }
