@@ -24,6 +24,10 @@ const AGENTS: [NodeId; 3] = [4, 5, 6];
 struct Pod {
     uid: u64,
     name: String,
+    /// Desired-replica slot (`p0`, `p1`, ...) this Pod fills. A replacement
+    /// for an evicted Pod gets a fresh name but the same slot, so two live
+    /// Pods sharing a slot is exactly a duplicate creation.
+    slot: String,
     node: Option<NodeId>,
     running: bool,
     /// Per-object revision for compare-and-swap.
@@ -33,9 +37,32 @@ struct Pod {
 #[derive(Clone, Debug)]
 enum Msg {
     List,
-    Listed(Vec<Pod>),
-    Create(String),
-    Delete(String),
+    Listed {
+        pods: Vec<Pod>,
+        /// Node lease expiry tick per agent known to the store.
+        leases: Vec<(NodeId, Time)>,
+        /// Revision of the Pod membership set (creates/deletes only), the
+        /// compare-and-swap token for a reconcile write.
+        membership_rev: u64,
+        /// Store time when the snapshot was taken.
+        at: Time,
+    },
+    /// Agents renew their node lease; the store stamps the expiry tick.
+    RenewLease {
+        ttl: u64,
+    },
+    /// One reconcile write, computed from a snapshot `reconcile_ticks`
+    /// earlier and applied atomically. With `cas` set the store applies it
+    /// only if membership has not changed since the snapshot; a stale
+    /// reconcile is dropped and the next one retries from a fresh snapshot.
+    /// `cas: false` is the deliberate bug.
+    Reconcile {
+        snapshot_rev: u64,
+        planned_at: Time,
+        creates: Vec<(String, String)>, // (slot, name)
+        deletes: Vec<String>,           // Pod names
+        cas: bool,
+    },
     /// `rv: None` is a forced bind that skips compare-and-swap (the bug).
     Bind {
         name: String,
@@ -57,6 +84,14 @@ struct Store {
     pods: BTreeMap<String, Pod>,
     next_uid: u64,
     next_rv: u64,
+    membership_rev: u64,
+    leases: BTreeMap<NodeId, Time>,
+    /// When each node's lease actually lapsed (cleared on renewal).
+    lapsed: BTreeMap<NodeId, Time>,
+    /// Reconcile writes that arrived after a lease lapsed while the
+    /// reconcile was in flight; proves the scenario exercised that race.
+    expiry_during_reconcile: u64,
+    stale_reconciles_rejected: u64,
 }
 
 #[derive(Clone)]
@@ -65,6 +100,13 @@ struct Controller {
     desired: usize,
     /// Test-only bug: never removes surplus pods.
     never_scales_down: bool,
+    /// Ticks between reading a snapshot and writing the reconcile result,
+    /// so the snapshot can be stale when the write lands.
+    reconcile_ticks: u64,
+    /// Test-only bug: reconcile writes skip the membership CAS check.
+    without_cas: bool,
+    /// Volatile: the in-flight reconcile write and its due tick.
+    pending: Option<(Time, Msg)>,
 }
 
 #[derive(Clone)]
@@ -91,25 +133,74 @@ enum Actor {
 type Out = Vec<(NodeId, Msg)>;
 
 impl Store {
-    fn handle(&mut self, from: NodeId, msg: Msg) -> Out {
-        match msg {
-            Msg::List => return vec![(from, Msg::Listed(self.pods.values().cloned().collect()))],
-            Msg::Create(name) => {
-                if !self.pods.contains_key(&name) {
-                    self.next_uid += 1;
-                    let (uid, rv) = (self.next_uid, self.bump());
-                    let pod = Pod {
-                        uid,
-                        name: name.clone(),
-                        node: None,
-                        running: false,
-                        rv,
-                    };
-                    self.pods.insert(name, pod);
-                }
+    fn tick(&mut self, now: Time) {
+        for (node, expiry) in &self.leases {
+            if *expiry <= now {
+                self.lapsed.entry(*node).or_insert(*expiry);
             }
-            Msg::Delete(name) => {
-                self.pods.remove(&name);
+        }
+    }
+
+    fn handle(&mut self, from: NodeId, msg: Msg, now: Time) -> Out {
+        match msg {
+            Msg::List => {
+                return vec![(
+                    from,
+                    Msg::Listed {
+                        pods: self.pods.values().cloned().collect(),
+                        leases: self.leases.iter().map(|(n, e)| (*n, *e)).collect(),
+                        membership_rev: self.membership_rev,
+                        at: now,
+                    },
+                )]
+            }
+            Msg::RenewLease { ttl } => {
+                self.leases.insert(from, now + ttl);
+                self.lapsed.remove(&from);
+            }
+            Msg::Reconcile {
+                snapshot_rev,
+                planned_at,
+                creates,
+                deletes,
+                cas,
+            } => {
+                if self
+                    .lapsed
+                    .values()
+                    .any(|lapsed_at| planned_at < *lapsed_at && *lapsed_at <= now)
+                {
+                    self.expiry_during_reconcile += 1;
+                }
+                if cas && snapshot_rev != self.membership_rev {
+                    self.stale_reconciles_rejected += 1;
+                    return vec![];
+                }
+                let mut changed = false;
+                for name in &deletes {
+                    changed |= self.pods.remove(name).is_some();
+                }
+                for (slot, name) in creates {
+                    if !self.pods.contains_key(&name) {
+                        self.next_uid += 1;
+                        let (uid, rv) = (self.next_uid, self.bump());
+                        self.pods.insert(
+                            name.clone(),
+                            Pod {
+                                uid,
+                                name,
+                                slot,
+                                node: None,
+                                running: false,
+                                rv,
+                            },
+                        );
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.membership_rev += 1;
+                }
             }
             Msg::Bind { name, node, rv } => {
                 let next = self.next_rv + 1;
@@ -136,7 +227,7 @@ impl Store {
                     }
                 }
             }
-            Msg::Listed(_) => {}
+            Msg::Listed { .. } => {}
         }
         vec![]
     }
@@ -150,34 +241,68 @@ impl Controller {
     fn handle(&mut self, input: Input<Msg, Cmd>, now: Time) -> Out {
         match input {
             Input::Command(Cmd::SetReplicas(n)) => self.desired = n,
-            Input::Tick if now.is_multiple_of(4) => return vec![(STORE, Msg::List)],
+            Input::Tick => {
+                if let Some((due, _)) = &self.pending {
+                    if *due <= now {
+                        let (_, write) = self.pending.take().unwrap();
+                        return vec![(STORE, write)];
+                    }
+                } else if now.is_multiple_of(4) {
+                    return vec![(STORE, Msg::List)];
+                }
+            }
             Input::Message {
-                msg: Msg::Listed(pods),
+                msg:
+                    Msg::Listed {
+                        pods,
+                        leases,
+                        membership_rev,
+                        at,
+                    },
                 ..
             } => {
-                let have: BTreeSet<&str> = pods.iter().map(|p| p.name.as_str()).collect();
-                if pods.len() < self.desired {
-                    return (0..)
-                        .map(|i| format!("p{i}"))
-                        .filter(|n| !have.contains(n.as_str()))
-                        .take(self.desired - pods.len())
-                        .map(|n| (STORE, Msg::Create(n)))
-                        .collect();
+                if self.pending.is_some() {
+                    return vec![]; // one reconcile in flight at a time
                 }
-                // Scale down: remove the highest names first.
-                let extra = if self.never_scales_down {
-                    0
-                } else {
-                    pods.len() - self.desired
-                };
-                let mut names: Vec<&String> = pods.iter().map(|p| &p.name).collect();
-                names.sort();
-                return names
-                    .into_iter()
-                    .rev()
-                    .take(extra)
-                    .map(|n| (STORE, Msg::Delete(n.clone())))
+                let leases: BTreeMap<NodeId, Time> = leases.into_iter().collect();
+                let wanted: BTreeSet<String> = (0..self.desired).map(|i| format!("p{i}")).collect();
+                let mut surviving: BTreeSet<String> = BTreeSet::new();
+                let mut deletes = vec![];
+                for p in &pods {
+                    // A Pod bound to a Node whose lease has expired is lost:
+                    // evict it and create a replacement for its slot in the
+                    // same write, so the slot never has two live Pods.
+                    let lost = p
+                        .node
+                        .is_some_and(|n| leases.get(&n).is_none_or(|expiry| *expiry <= at));
+                    let surplus = !wanted.contains(&p.slot) || surviving.contains(&p.slot);
+                    if lost || (surplus && !self.never_scales_down) {
+                        deletes.push(p.name.clone());
+                    } else {
+                        surviving.insert(p.slot.clone());
+                    }
+                }
+                // Generated names are unique per reconcile attempt, so a
+                // stale write that slips past the CAS check creates a
+                // second Pod for the slot instead of colliding by name.
+                let creates: Vec<(String, String)> = wanted
+                    .iter()
+                    .filter(|slot| !surviving.contains(*slot))
+                    .map(|slot| (slot.clone(), format!("{slot}@{membership_rev}-{now}")))
                     .collect();
+                if creates.is_empty() && deletes.is_empty() {
+                    return vec![];
+                }
+                self.pending = Some((
+                    now + self.reconcile_ticks,
+                    Msg::Reconcile {
+                        snapshot_rev: membership_rev,
+                        planned_at: now,
+                        creates,
+                        deletes,
+                        cas: !self.without_cas,
+                    },
+                ));
             }
             _ => {}
         }
@@ -190,10 +315,25 @@ impl Scheduler {
         match input {
             Input::Tick if now.is_multiple_of(3) => return vec![(STORE, Msg::List)],
             Input::Message {
-                msg: Msg::Listed(pods),
+                msg: Msg::Listed {
+                    pods, leases, at, ..
+                },
                 ..
             } => {
-                let mut load: BTreeMap<NodeId, usize> = AGENTS.iter().map(|&a| (a, 0)).collect();
+                // Only bind to agents whose lease is still live.
+                let live: BTreeSet<NodeId> = leases
+                    .iter()
+                    .filter(|(_, expiry)| *expiry > at)
+                    .map(|(node, _)| *node)
+                    .collect();
+                let mut load: BTreeMap<NodeId, usize> = AGENTS
+                    .iter()
+                    .filter(|a| live.contains(a))
+                    .map(|&a| (a, 0))
+                    .collect();
+                if load.is_empty() {
+                    return vec![];
+                }
                 for n in pods.iter().filter_map(|p| p.node) {
                     *load.entry(n).or_default() += 1;
                 }
@@ -205,7 +345,7 @@ impl Scheduler {
                         // Least loaded, lowest id on ties.
                         *load.iter().min_by_key(|(id, l)| (**l, **id)).unwrap().0
                     };
-                    *load.get_mut(&node).unwrap() += 1;
+                    *load.entry(node).or_default() += 1;
                     out.push((
                         STORE,
                         Msg::Bind {
@@ -226,9 +366,11 @@ impl Scheduler {
 impl Agent {
     fn handle(&mut self, id: NodeId, input: Input<Msg, Cmd>, now: Time) -> Out {
         match input {
-            Input::Tick if now % 3 == 1 => return vec![(STORE, Msg::List)],
+            Input::Tick if now % 3 == 1 => {
+                return vec![(STORE, Msg::RenewLease { ttl: 12 }), (STORE, Msg::List)]
+            }
             Input::Message {
-                msg: Msg::Listed(pods),
+                msg: Msg::Listed { pods, .. },
                 ..
             } => {
                 let mine: Vec<&Pod> = pods.iter().filter(|p| p.node == Some(id)).collect();
@@ -259,7 +401,11 @@ impl Node for Member {
     fn handle(&mut self, now: Time, input: Input<Msg, Cmd>) -> Vec<(NodeId, Msg)> {
         match &mut self.actor {
             Actor::Store(s) => match input {
-                Input::Message { from, msg } => s.handle(from, msg),
+                Input::Message { from, msg } => s.handle(from, msg, now),
+                Input::Tick => {
+                    s.tick(now);
+                    vec![]
+                }
                 _ => vec![],
             },
             Actor::Controller(c) => c.handle(input, now),
@@ -273,6 +419,10 @@ impl Node for Member {
     fn recover(&self) -> Self {
         let actor = match &self.actor {
             Actor::Agent(_) => Actor::Agent(Agent::default()),
+            Actor::Controller(c) => Actor::Controller(Controller {
+                pending: None,
+                ..c.clone()
+            }),
             other => other.clone(),
         };
         Member { id: self.id, actor }
@@ -294,6 +444,7 @@ enum Bug {
     None,
     SchedulerWithoutCas,
     ControllerNeverScalesDown,
+    ReconcileWithoutCas,
 }
 
 fn cluster(seed: u64, bug: Bug) -> Sim<Member> {
@@ -305,6 +456,9 @@ fn cluster(seed: u64, bug: Bug) -> Sim<Member> {
             Actor::Controller(Controller {
                 desired: 0,
                 never_scales_down: bug == Bug::ControllerNeverScalesDown,
+                reconcile_ticks: 6,
+                without_cas: bug == Bug::ReconcileWithoutCas,
+                pending: None,
             }),
         ),
         m(SCHED_A, Actor::Scheduler(Scheduler { broken: false })),
@@ -357,6 +511,15 @@ fn safety(sim: &Sim<Member>) -> Result<(), String> {
     let names: BTreeSet<&String> = store(sim).pods.values().map(|p| &p.name).collect();
     if names.len() != store(sim).pods.len() {
         return Err("two live pods share a name".into());
+    }
+    let mut slot_owner: BTreeMap<&str, &str> = BTreeMap::new();
+    for p in store(sim).pods.values() {
+        if let Some(prev) = slot_owner.insert(&p.slot, &p.name) {
+            return Err(format!(
+                "duplicate pod for replica slot {}: {prev} and {}",
+                p.slot, p.name
+            ));
+        }
     }
     for p in store(sim).pods.values() {
         match p.node {
@@ -501,6 +664,52 @@ fn a_controller_that_never_scales_down_fails_convergence_and_replays() {
         assert!(v.message.starts_with("did not converge"), "{v}");
     }
     let (seed, v) = &failing[0];
+    assert_eq!(scenario(*seed, bug).err().as_ref(), Some(v));
+    assert!(scenario(*seed, Bug::None).is_ok());
+}
+
+/// Lease expiry during a slow reconcile: the write computed from the stale
+/// snapshot must not create a duplicate Pod for a replica slot (the slot
+/// invariant in `safety`, checked every step), and the counters prove the
+/// race and the CAS rejection actually happened across the seeds.
+#[test]
+fn lease_expiry_during_slow_reconcile_creates_no_duplicate() {
+    let (mut expiry, mut stale) = (0, 0);
+    for seed in 0..60 {
+        let sim = scenario(seed, Bug::None).unwrap_or_else(|v| panic!("{v}"));
+        expiry += store(&sim).expiry_during_reconcile;
+        stale += store(&sim).stale_reconciles_rejected;
+    }
+    assert!(
+        expiry > 0,
+        "no lease expired during an in-flight reconcile in 60 seeds"
+    );
+    assert!(
+        stale > 0,
+        "no stale reconcile write was rejected by the CAS check in 60 seeds"
+    );
+}
+
+/// The same scenario with the reconcile CAS check removed: a stale write
+/// landing after a newer reconcile (or after a lease healed and the slot was
+/// refilled) creates a second Pod for the slot, and the invariant catches it.
+#[test]
+fn a_reconcile_without_cas_is_caught_and_replays() {
+    let bug = Bug::ReconcileWithoutCas;
+    let failing: Vec<(u64, Violation)> = (0..100)
+        .filter_map(|seed| scenario(seed, bug).err().map(|v| (seed, v)))
+        .collect();
+    eprintln!(
+        "reconcile-without-cas caught on {}/100 seeds",
+        failing.len()
+    );
+    assert!(
+        !failing.is_empty(),
+        "the invariant checker missed a reconcile without CAS in 100 seeds"
+    );
+    let (seed, v) = &failing[0];
+    assert_eq!(v.seed, *seed);
+    assert!(v.message.contains("duplicate pod for replica slot"), "{v}");
     assert_eq!(scenario(*seed, bug).err().as_ref(), Some(v));
     assert!(scenario(*seed, Bug::None).is_ok());
 }
