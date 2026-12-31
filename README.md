@@ -76,3 +76,51 @@ Proposed follow-up Issues (to be opened by a human or the planner; they are outs
 - fleetr-ctrl: adapter running the Deployment reconciler under `Faults::CHAOS` with the store fake; invariant "no duplicate Pod creation after a partition heals".
 - fleetr-sched: adapter running filter/score/CAS bind with two schedulers; invariant "no Pod is bound twice".
 - fleetr-agent: adapter running the sync loop and node lease renewal; invariant "an agent never reports ready for a Pod that was deleted" and lease expiry versus slow reconcile.
+
+## Rollout-analysis false-action measurement
+
+`tests/analysis_sweep.rs` measures the fleetr-metrics analysis evaluator
+(`evaluate_error_ratio`) under synthetic traffic, the measurement
+fleetr-metrics `docs/metrics.md` child issue 7 requires before a rollback
+controller acts on verdicts. Per seed: ~1 request/s pushed as cumulative
+counters every 15s for 45 minutes, 5% of batches dropped, 10% delayed
+30-120s (arriving out of order), and a producer counter reset in 30% of
+seeds. Three regimes (healthy 1.5% errors, breaching 20% errors, and a
+healthy-to-breaching switch mid-window) are judged every 120s over a grid
+of threshold (0.02/0.05/0.10) x window (60s/300s/900s) x min-samples
+(10/100/500), all cells on the same traffic per seed. 200 seeds per
+scenario, 3,200 evaluations per cell and regime; evaluations within a
+seed share overlapping windows, so rates are per evaluation, not per
+independent trial. Run `cargo test --test analysis_sweep -- --nocapture`
+for the full table.
+
+Headline numbers (measured on this synthetic traffic):
+
+- Default-shaped rule (threshold 0.05, window 300s, min-samples 100):
+  false-breach 0/3,200 healthy evaluations, missed breach 0/3,200
+  breaching evaluations.
+- A tight threshold false-breaches often at short windows and less as
+  the window grows: at threshold 0.02, min-samples 10, false-breach is
+  758/3,200 (23.7%) at a 60s window, 441/3,200 (13.8%) at 300s, and
+  169/3,200 (5.3%) at 900s. At threshold 0.05 the 60s window still
+  false-breaches 32/3,200 (1.0%).
+- Min-samples above what the window can contain at this request rate
+  (100 in 60s, 500 in 300s) makes every verdict insufficient-data in
+  both regimes: the floor must be sized to the window and traffic, or
+  the rule never fires at all.
+- Switch scenario under the default-shaped rule: 0/800 false breaches
+  before the switch, detection in 1,800/1,800 evaluations once the
+  window is fully breaching traffic, and the first breach within one
+  window (300s) of the switch in 200/200 seeds (worst lag 150s at the
+  120s evaluation cadence).
+- Dropped/delayed batches and counter resets mostly cost data, not
+  correctness: the only insufficient-data verdicts at reachable
+  min-samples are 11/3,200 (0.3%) in the 60s window, because cumulative
+  counters make a dropped intermediate batch lose no requests.
+
+Hypothesis: these rates carry over to real traffic only if real error
+processes are roughly independent per request at a similar rate; bursty
+or correlated errors would false-breach more at every window.
+Verification method: replay the same sweep against recorded
+production-shaped traffic once a metrics producer exists, and compare
+the table cell by cell.
