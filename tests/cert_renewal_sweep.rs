@@ -1,12 +1,13 @@
 //! Cert-renewal outage sweep for `fleetr_agent::cert::PodCertPlanner`
-//! (fleetr-sim#20): the fault-injection measurement behind the planner's
-//! hypothesis that renewing a leaf at two thirds of its validity, with
-//! the default exponential backoff (10 s doubling to a 300 s cap), rides
-//! out an API outage shorter than the remaining third without the leaf
-//! expiring (fleetr#310).
+//! (fleetr-sim#20, updated for the half-remaining default in
+//! fleetr-sim#22): the fault-injection measurement behind the planner's
+//! hypothesis that renewing a leaf at half of its validity, with the
+//! default exponential backoff (10 s doubling to a 300 s cap), rides out
+//! an API outage shorter than one third of validity without the leaf
+//! expiring (fleetr#310, fleetr-agent#79).
 //!
 //! Model: one Pod leaf of one-hour validity issued at t=0, so renewal is
-//! due at t=2400 s and expiry is t=3600 s. The real planner (default
+//! due at t=1800 s and expiry is t=3600 s. The real planner (default
 //! config) is driven once per simulated second; a request inside the
 //! outage window `[start, start + length)` fails and is reported with
 //! `record_failure`, a request outside it succeeds, delivers a fresh
@@ -27,8 +28,9 @@ use fleetr_agent::cert::{LeafValidity, PodCertConfig, PodCertInput, PodCertPlann
 /// Leaf validity: one hour, the shortest lifetime the planner's
 /// hypothesis claims to cover.
 const VALIDITY_S: u64 = 3600;
-/// Renewal point at the default fraction: two thirds through validity.
-const RENEWAL_S: u64 = VALIDITY_S * 2 / 3;
+/// Renewal point at the default fraction: half through validity
+/// (one half remaining, fleetr-agent#79).
+const RENEWAL_S: u64 = VALIDITY_S / 2;
 /// Outage lengths swept, seconds: 0, fractions of validity up to just
 /// under one third (1199 s), exactly one third, and over one third.
 const LENGTHS_S: [u64; 9] = [0, 300, 600, 900, 1080, 1199, 1200, 1500, 1800];
@@ -124,20 +126,18 @@ fn cert_renewal_outage_sweep() {
         rows.push((len_s, expired, worst_gap));
     }
 
-    // The bound the sweep can actually assert. An outage that ends at
-    // or before the last backoff attempt before expiry (t=3310 s: the
-    // attempt schedule from the renewal point is 2400, 2410, 2430,
-    // 2470, 2550, 2710, 3010, 3310, then 3610 past expiry) never lets
+    // The bound the sweep asserts. An outage that ends at or before
+    // the last backoff attempt before expiry (t=3310 s: the attempt
+    // schedule from the renewal point is 1800, 1810, 1830, 1870, 1950,
+    // 2110, 2410, 2710, 3010, 3310, then 3610 past expiry) never lets
     // the leaf expire, whatever its start offset: either renewal
-    // already succeeded before the outage, or that attempt lands
-    // after the outage ends and before expiry. In length terms, for
-    // an outage starting at the renewal point that is 910 s, about a
-    // quarter of validity -- not the full third the hypothesis
-    // states, because the 300 s backoff cap can push the first
-    // post-outage attempt past expiry when the outage ends in the
-    // last 290 s before expiry. The counterexample below pins that
-    // refutation so the table cannot silently drift back to claiming
-    // the full third.
+    // already succeeded before the outage, or that attempt lands after
+    // the outage ends and before expiry. In length terms, for an
+    // outage starting at the renewal point that is 1510 s, about 0.42
+    // of validity -- comfortably over the one third the hypothesis
+    // states, which the old one-third-remaining default refuted
+    // (fleetr-sim#20: a 1199 s outage from t=2400 s renewed 10 s after
+    // expiry). The pinned cases below keep both numbers honest.
     for &len_s in &LENGTHS_S {
         for &off in &OFFSETS_S {
             let end_s = start_s(off) + len_s;
@@ -151,35 +151,36 @@ fn cert_renewal_outage_sweep() {
             }
         }
     }
-    // No outage at all, and outages up to a quarter of validity
-    // starting at or after the renewal point, never expire: renewal
-    // is attempted at t=2400 s and the backoff schedule reaches a
-    // post-outage attempt by t=3310 s at the latest.
+    // Every swept length up to 1500 s (about 0.42 of validity) never
+    // expires at any start offset; only the half-validity outage
+    // does, and only when it starts late enough to cover the last
+    // pre-expiry attempt.
     for (len_s, expired, _) in &rows {
-        if *len_s <= 900 {
+        if *len_s <= 1500 {
             assert_eq!(*expired, 0, "outage {len_s}s expired in some offset");
         }
     }
-    // Counterexample to the headline as stated: a 1199 s outage
-    // (just under one third of validity) starting exactly at the
-    // renewal point ends at t=3599 s, one second before expiry, but
-    // the capped backoff does not retry until t=3610 s, so the leaf
-    // is expired for 10 s. Shortening the cap or renewing earlier
-    // would change this number; if it changes, update the README
-    // table and this assertion together.
-    let counterexample = run(PodCertConfig::default(), RENEWAL_S, 1199);
-    assert_eq!(counterexample.renewed_at_s, 3610);
-    assert_eq!(counterexample.gap_s(), 10);
-    // Exactly one third from the renewal point ends at expiry; the
-    // same retry lands 10 s late.
+    // The old counterexample now rides out: a 1199 s outage (just
+    // under one third of validity) starting exactly at the renewal
+    // point ends at t=2999 s and the next backoff attempt renews at
+    // t=3010 s, well inside validity.
+    let just_under_third = run(PodCertConfig::default(), RENEWAL_S, 1199);
+    assert_eq!(just_under_third.renewed_at_s, 3010);
+    assert_eq!(just_under_third.gap_s(), 0);
+    // Exactly one third from the renewal point ends at t=3000 s; the
+    // same attempt renews it.
     let exactly_third = run(PodCertConfig::default(), RENEWAL_S, 1200);
-    assert_eq!(exactly_third.gap_s(), 10);
-    // Over one third, expiry is unavoidable and the gap grows with
-    // the outage: 1800 s from the renewal point ends at t=4200 s and
-    // the first attempt at or after that is t=4210 s.
-    let over_third = run(PodCertConfig::default(), RENEWAL_S, 1800);
-    assert_eq!(over_third.renewed_at_s, 4210);
-    assert_eq!(over_third.gap_s(), 610);
+    assert_eq!(exactly_third.renewed_at_s, 3010);
+    assert_eq!(exactly_third.gap_s(), 0);
+    // Pinned worst case: a half-validity outage from the renewal
+    // point ends exactly at expiry and the capped backoff does not
+    // retry until t=3610 s, so the leaf is expired for 10 s.
+    // Shortening the cap or renewing earlier would change this
+    // number; if it changes, update the README table and this
+    // assertion together.
+    let half = run(PodCertConfig::default(), RENEWAL_S, 1800);
+    assert_eq!(half.renewed_at_s, 3610);
+    assert_eq!(half.gap_s(), 10);
 }
 
 #[test]
@@ -205,5 +206,5 @@ fn sweep_catches_renewal_at_expiry_mutant() {
     // The real planner renews inside validity for the same outage.
     let real = run(PodCertConfig::default(), RENEWAL_S, 300);
     assert!(!real.expired());
-    assert_eq!(real.renewed_at_s, 2710);
+    assert_eq!(real.renewed_at_s, 2110);
 }
