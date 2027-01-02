@@ -34,18 +34,23 @@
 //!   peak score 68, with 8,565 of 300,000 ticks scoring >= 60, so the
 //!   margin to the 70 threshold is 2 points at the observed peak.
 //! - Sustained disk-error + lease stop: 500/500 seeds latched,
-//!   detection delay 17..=21 ticks (mean 19.04), inside the stated
-//!   21-tick bound; no seed latched before onset.
+//!   detection delay 19..=23 ticks (mean 21.04), inside the stated
+//!   23-tick bound; no seed latched before onset. The delay includes
+//!   the persistence requirement (`persistence_ticks` default 3,
+//!   fleetr-project/fleetr-ctrl#74): the score must stay at or above
+//!   the threshold for 3 consecutive ticks, adding 2 ticks over the
+//!   pre-persistence measurement (17..=21, mean 19.04).
 //! - Sustained disk-error only (fresh lease): 0/500 latched, peak 50.
 //!   Lease-delay only: 0/500 latched, peak 40 (the cap). A single
 //!   signal alone never evacuates at the defaults.
-//! - Coincident transients: 500/500 seeds false-evacuated, 3,496 latch
-//!   transitions and 3,756 latched ticks in total. One tick with both
-//!   transient signals true (80 points) is enough; there is no
-//!   persistence requirement. Whether that is acceptable depends on
-//!   how often real disk-error and memory-pressure conditions coincide
-//!   transiently (hypothesis above); the tuning follow-up is
-//!   fleetr-project/fleetr-ctrl#74.
+//! - Coincident transients: 0/500 seeds false-evacuated (0 latch
+//!   transitions), with 3,527 ticks scoring >= 60 (both signals true,
+//!   80 points) so the zero is not vacuous. Before the persistence
+//!   requirement this scenario false-evacuated in 500/500 seeds; a
+//!   single coincident tick no longer latches, and three consecutive
+//!   coincident ticks never occurred in these traces. How often real
+//!   disk-error and memory-pressure conditions coincide transiently
+//!   for 3+ consecutive ticks remains a hypothesis (above).
 //!
 //! Hypothesis: these rates carry over to a real cluster only if real
 //! condition flapping looks like these traces (burst lengths, duty
@@ -68,8 +73,10 @@ const TICKS: u64 = 600;
 /// ticks from onset (inclusive) to the first latched tick. Worst case
 /// by construction: the lease was renewed on the onset tick, so the
 /// score needs the 10s TTL plus 10s overdue (20 lease points on top of
-/// the 50 disk points) before it reaches 70.
-const DETECTION_BOUND_TICKS: u64 = 21;
+/// the 50 disk points) before it reaches 70, plus
+/// `persistence_ticks - 1` (2 at the default) further ticks at or
+/// above the threshold before the latch engages.
+const DETECTION_BOUND_TICKS: u64 = 23;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Scenario {
@@ -418,20 +425,26 @@ fn evacuation_sweep_bounds() {
     assert_eq!(lease_only.peak_score, 40, "lease cap never reached");
     assert_eq!(lease_only.latched_seeds, 0);
 
-    // Coincident transients: with no persistence requirement in the
-    // planner, a single tick where both transient signals coincide
-    // (80 points) latches an evacuation of a Node with no sustained
-    // failure, in nearly every seed. This asserts the measured
-    // behavior of the current defaults, not a desired bound; if a
-    // tuning change adds persistence, update this bound and the
-    // recorded numbers together.
+    // Coincident transients: the persistence requirement
+    // (persistence_ticks default 3, fleetr-ctrl#74) means a single
+    // tick where both transient signals coincide (80 points) no
+    // longer latches an evacuation of a Node with no sustained
+    // failure. Measured 0/500 seeds latched with thousands of
+    // coincident ticks, so the zero is not vacuous; a regression to
+    // single-tick latching (persistence effectively 1) fails here.
     let coincident = &sweep.coincident_transients;
     assert!(coincident.disk_ticks > 0 && coincident.memory_ticks > 0);
     assert!(
-        coincident.latched_seeds * 20 >= SEEDS * 19,
-        "coincident transients latched in only {}/{SEEDS} seeds",
+        coincident.near_threshold_ticks > 0,
+        "no coincident ticks: the zero latch count would be vacuous"
+    );
+    assert_eq!(coincident.peak_score, 80);
+    assert_eq!(
+        coincident.latched_seeds, 0,
+        "coincident transients latched in {}/{SEEDS} seeds",
         coincident.latched_seeds
     );
+    assert_eq!(coincident.latch_transitions, 0);
 }
 
 #[test]
@@ -461,12 +474,19 @@ fn hysteresis_tick(
 
 #[test]
 fn hysteresis_band_holds_until_below_clear_threshold() {
-    // Latch at 80 (disk + memory), then walk the score down through
-    // the band: 50 (disk only) and exactly 40 (lease cap, no signals)
-    // stay latched; 38 (lease 19s overdue, no signals) unlatches.
+    // Latch at 80 (disk + memory) under the persistence rule
+    // (persistence_ticks default 3): the first two over-threshold
+    // ticks do not latch, the third does. Then walk the score down
+    // through the band: 50 (disk only) and exactly 40 (lease cap, no
+    // signals) stay latched; 38 (lease 19s overdue, no signals)
+    // unlatches.
     let (state, latched) =
         hysteresis_tick(EvacuateState::default(), subject(true, true, Some(0)), 0);
-    assert!(latched, "80 points must latch");
+    assert!(!latched, "one 80-point tick must not latch (persistence)");
+    let (state, latched) = hysteresis_tick(state, subject(true, true, Some(0)), 0);
+    assert!(!latched, "two 80-point ticks must not latch (persistence)");
+    let (state, latched) = hysteresis_tick(state, subject(true, true, Some(0)), 0);
+    assert!(latched, "three consecutive 80-point ticks must latch");
     let (state, latched) = hysteresis_tick(state, subject(true, false, Some(1000)), 1000);
     assert!(latched, "50 points inside the band must stay latched");
     let (state, latched) = hysteresis_tick(state, subject(false, false, None), 2000);
@@ -492,8 +512,14 @@ fn latched_node_never_alternates_while_score_flaps_in_band() {
     // the score drops below the band.
     for seed in 0..50u64 {
         let mut rng = Rng::new(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x66);
-        let (mut state, latched) =
+        // Establish the latch under the persistence rule: three
+        // consecutive 80-point ticks (persistence_ticks default 3).
+        let (state, latched) =
             hysteresis_tick(EvacuateState::default(), subject(true, true, Some(0)), 0);
+        assert!(!latched);
+        let (state, latched) = hysteresis_tick(state, subject(true, true, Some(0)), 0);
+        assert!(!latched);
+        let (mut state, latched) = hysteresis_tick(state, subject(true, true, Some(0)), 0);
         assert!(latched);
         for tick in 1..=200u64 {
             let now_ms = (tick + 100) * 1000;

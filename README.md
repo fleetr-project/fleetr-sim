@@ -144,19 +144,20 @@ Headline numbers (measured on these synthetic traces):
   of 300,000 ticks scoring 60 or more. The margin at the observed peak
   is 2 points.
 - Sustained disk-error failure with lease renewals stopped: 500/500
-  seeds latched, detection delay 17-21 ticks (mean 19.04) from onset,
-  inside the stated 21-tick bound. Detection waits for lease delay to
-  accrue: disk-error alone is 50 points, under the threshold.
+  seeds latched, detection delay 19-23 ticks (mean 21.04) from onset,
+  inside the stated 23-tick bound. Detection waits for lease delay to
+  accrue (disk-error alone is 50 points, under the threshold) and for
+  the persistence requirement (`persistence_ticks` default 3,
+  fleetr-ctrl#74): 3 consecutive ticks at or above the threshold.
 - Single signals never evacuate at the defaults: sustained disk-error
   with a fresh lease peaks at 50 (0/500 latched) and lease delay alone
   caps at 40 (0/500 latched).
 - Coincident transients (disk-error and memory-pressure each true
   independently on 10% of ticks, fresh lease, no sustained failure):
-  500/500 seeds false-evacuated, 3,496 latch transitions. A single
-  tick with both signals true scores 80 and latches; the planner has
-  no persistence requirement, so transient coincidence is the
-  false-evacuation path the defaults leave open; the tuning decision
-  is tracked as fleetr-project/fleetr-ctrl#74.
+  0/500 seeds false-evacuated, with 3,527 ticks scoring 80 (both
+  signals true), so the zero is not vacuous. Before the persistence
+  requirement (fleetr-ctrl#74) this scenario false-evacuated in
+  500/500 seeds; a single coincident tick no longer latches.
 - Hysteresis holds as specified: a latched Node whose score flaps
   inside the 40-69 band stays latched on every tick, and unlatches
   only below the 40 clear threshold.
