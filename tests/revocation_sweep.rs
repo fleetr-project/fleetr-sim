@@ -5,13 +5,14 @@
 //! `docs/pod-mtls.md` child issue 5; server side fleetr#320 and
 //! fleetr-api#167).
 //!
-//! Modelled, not driven: the agent-side fetch planner
-//! (fleetr-agent#83) is not on fleetr-agent main yet, so this sweep
-//! models its stated shape directly -- fetch every cadence interval,
-//! on failure retry after a backoff of 10 s doubling to a 300 s cap
-//! (the cert planner's shape), reset on success. When the planner
-//! lands, driving it directly should reproduce these numbers; that
-//! comparison is the verification for the model.
+//! Driven, not modelled: the agent-side fetch planner
+//! (fleetr-agent#83, on fleetr-agent main) is driven directly
+//! through every cell, with the cadence swept through
+//! `RevocationPlannerConfig` and the landed backoff defaults
+//! (10 s doubling to a 300 s cap, reset on success) kept. A fetch
+//! enforces the revocation exactly when the planner condemns the
+//! held leaf, so the numbers measure the shipped planner, not a
+//! restatement of its shape.
 //!
 //! One leaf issued at t=0 with one-hour validity (expiry t=3600 s)
 //! is revoked at a seeded uniform offset inside its validity. The
@@ -30,7 +31,10 @@
 //! propagation measurement"); run with `-- --nocapture` for the
 //! full table.
 
+use fleetr_agent::cert::PodKey;
+use fleetr_agent::{HeldLeaf, HeldLeafKey, RevocationPlanner, RevocationPlannerConfig};
 use fleetr_sim::Rng;
+use std::collections::BTreeSet;
 
 /// Leaf validity: one hour.
 const VALIDITY_S: u64 = 3600;
@@ -41,10 +45,12 @@ const CADENCES_S: [u64; 4] = [10, 30, 60, 300];
 const OUTAGES_S: [u64; 4] = [0, 600, 1200, 1800];
 /// Seeds per cell; the same seeds at every cadence and outage.
 const SEEDS: u64 = 500;
-/// First retry delay after a failed fetch, seconds.
-const BACKOFF_START_S: u64 = 10;
-/// Retry delay cap, seconds.
+/// Retry delay cap of the landed planner defaults, seconds; the
+/// bound assertions use it, the planner itself owns the schedule.
 const BACKOFF_CAP_S: u64 = 300;
+/// Serial of the one held leaf; the fetched set names it once the
+/// revocation time has passed.
+const LEAF_SERIAL: u128 = 1;
 
 #[derive(Debug, Clone, Copy)]
 struct Outcome {
@@ -61,42 +67,67 @@ impl Outcome {
     }
 }
 
-/// Simulate one agent. Fetches start at `phase_s`, repeat every
-/// `cadence_s` after a success, and retry with doubling backoff
+/// Simulate one agent by driving the real planner. Fetches start
+/// at `phase_s` (the planner's first fetch is due immediately, so
+/// the phase is when this agent starts), repeat every `cadence_s`
+/// after a success, and retry with the planner's doubling backoff
 /// (capped) after a failure inside `[outage_start_s,
-/// outage_start_s + outage_len_s)`. Returns when a successful fetch
-/// at or after `revoked_at_s` enforces the revocation.
+/// outage_start_s + outage_len_s)`. The outage start is signed: a
+/// window that began before the leaf was issued (`outage_start_s`
+/// negative) ends at `outage_start_s + outage_len_s`, not a full
+/// length after issuance. Returns when a successful fetch condemns
+/// the held leaf, i.e. first succeeds at or after `revoked_at_s`.
 fn run(
     cadence_s: u64,
     phase_s: u64,
     revoked_at_s: u64,
-    outage_start_s: u64,
+    outage_start_s: i64,
     outage_len_s: u64,
 ) -> Outcome {
-    let outage_end_s = outage_start_s + outage_len_s;
+    let outage_end_s = outage_start_s + outage_len_s as i64;
+    let held = [HeldLeaf {
+        key: HeldLeafKey::Pod(PodKey {
+            pod: "pod".into(),
+            uid: "uid-pod".into(),
+        }),
+        serial: LEAF_SERIAL,
+    }];
+    let mut planner = RevocationPlanner::new(RevocationPlannerConfig {
+        cadence_ms: cadence_s * 1000,
+        ..RevocationPlannerConfig::default()
+    });
     let mut now_s = phase_s;
-    let mut backoff_s = BACKOFF_START_S;
     loop {
         // Attempts are spaced at most max(cadence, cap) apart and
         // the outage is finite, so this terminates; the bound turns
         // a modelling bug into a panic instead of a hang.
         assert!(
             now_s <= revoked_at_s + outage_len_s + cadence_s + BACKOFF_CAP_S,
-            "no enforcement by bound (cadence {cadence_s}, revoke {revoked_at_s}, \
-             outage {outage_start_s}+{outage_len_s})"
+            "no enforcement by bound (cadence {cadence_s}, revoke {revoked_at_s}, outage {outage_start_s}+{outage_len_s})"
         );
-        if now_s >= outage_start_s && now_s < outage_end_s {
-            now_s += backoff_s;
-            backoff_s = (backoff_s * 2).min(BACKOFF_CAP_S);
-        } else if now_s >= revoked_at_s {
-            return Outcome {
-                revoked_at_s,
-                enforced_at_s: now_s,
-            };
+        assert!(
+            planner.plan(now_s * 1000),
+            "planner did not ask for the fetch at {now_s} s"
+        );
+        if (now_s as i64) >= outage_start_s && (now_s as i64) < outage_end_s {
+            planner.record_failure(now_s * 1000);
         } else {
-            backoff_s = BACKOFF_START_S;
-            now_s += cadence_s;
+            let revoked = if now_s >= revoked_at_s {
+                BTreeSet::from([LEAF_SERIAL])
+            } else {
+                BTreeSet::new()
+            };
+            if !planner
+                .record_success(now_s * 1000, &held, &revoked)
+                .is_empty()
+            {
+                return Outcome {
+                    revoked_at_s,
+                    enforced_at_s: now_s,
+                };
+            }
         }
+        now_s = planner.next_fetch_at_ms().expect("outcome recorded") / 1000;
     }
 }
 
@@ -108,13 +139,15 @@ fn seeded_run(seed: u64, cadence_s: u64, outage_len_s: u64) -> Outcome {
     let phase_s = rng.below(cadence_s);
     // Revocation lands uniformly inside the outage window; the
     // window may start before the leaf was issued, which only means
-    // the agent was already in backoff when the leaf appeared.
+    // the agent was already in backoff when the leaf appeared. The
+    // start stays signed: clamping it to 0 would extend the outage
+    // end by the clamped amount and inflate every mean.
     let into_outage_s = if outage_len_s == 0 {
         0
     } else {
         rng.below(outage_len_s)
     };
-    let outage_start_s = revoked_at_s.saturating_sub(into_outage_s);
+    let outage_start_s = revoked_at_s as i64 - into_outage_s as i64;
     run(
         cadence_s,
         phase_s,
@@ -198,7 +231,7 @@ fn revocation_propagation_sweep() {
         }
     }
 
-    // Headline at the planner's stated 60 s cadence: with no outage
+    // Headline at the planner's default 60 s cadence: with no outage
     // the worst delay is the cadence itself, and even a
     // third-of-validity outage keeps the worst delay inside
     // outage + backoff cap (1500 s), so a revocation issued in the
@@ -256,6 +289,15 @@ fn pinned_fetch_schedule_cases() {
     // later.
     let outcome = run(60, 0, 131, 0, 70);
     assert_eq!(outcome.enforced_at_s, 190);
+    // Outage started before the leaf was issued: revocation at
+    // 100 s, 500 s into a 1200 s outage, so the window is
+    // [-400, 800), not [0, 1200). Attempts at 0, 10, 30, 70, 150,
+    // 310, 610 fail inside it and 910 is the first success. The
+    // clamped placement ([0, 1200)) would enforce at 1210 s, so
+    // this case fails on a saturating-subtraction placement.
+    let outcome = run(60, 0, 100, 100 - 500, 1200);
+    assert_eq!(outcome.enforced_at_s, 910);
+    assert_eq!(outcome.delay_s(), 810);
 }
 
 #[test]
