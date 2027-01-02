@@ -9,3 +9,4 @@ publish = false
 fleetr-raft = { git = "https://github.com/fleetr-project/fleetr-raft", branch = "main" }
 fleetr-metrics = { git = "https://github.com/fleetr-project/fleetr-metrics", branch = "main" }
 fleetr-ctrl = { git = "https://github.com/fleetr-project/fleetr-ctrl", branch = "main" }
+fleetr-agent = { git = "https://github.com/fleetr-project/fleetr-agent", branch = "main" }

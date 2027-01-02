@@ -167,3 +167,64 @@ condition flapping matches these traces (burst lengths, duty cycles,
 lease jitter, signal independence). Verification method: replay the
 same sweep against recorded Node-condition and lease traces once the
 server loop wires evacuation in, and compare scenario by scenario.
+
+## Cert renewal outage measurement
+
+`tests/cert_renewal_sweep.rs` measures the real
+`fleetr_agent::cert::PodCertPlanner` at its default config (renew when
+one third of validity remains, backoff 10 s doubling to a 300 s cap,
+no jitter), the fault-injection measurement behind the hypothesis in
+fleetr#310 that renewing at two thirds of validity rides out an API
+outage shorter than the remaining third. One Pod leaf of one-hour
+validity (renewal due at t=2400 s, expiry t=3600 s) is driven once per
+simulated second through an outage window of swept length and start
+offset relative to the renewal point (every 60 s from 1200 s before
+to 600 s after it, 31 offsets per length; no jitter is modelled, the
+dense offset sweep covers every alignment of outage end against the
+backoff schedule). Requests inside the outage fail, the first request
+outside it succeeds and ends the run. A run counts as expired when
+the successful renewal lands at or after expiry. Run
+`cargo test --test cert_renewal_sweep -- --nocapture` for the table.
+
+Measured (31 start offsets per row):
+
+```text
+outage_len_s  len/validity  runs  expired  expired_frac  worst_gap_s  max_attempts
+           0         0.000    31        0         0.000            0             1
+         300         0.083    31        0         0.000            0             6
+         600         0.167    31        0         0.000            0             7
+         900         0.250    31        0         0.000            0             8
+        1080         0.300    31        3         0.097           10             9
+        1199         0.333    31        5         0.161           10             9
+        1200         0.333    31        5         0.161           10             9
+        1500         0.417    31       10         0.323          310            10
+        1800         0.500    31       15         0.484          610            11
+```
+
+The headline as stated does not hold for a one-hour leaf: outages up
+to a quarter of validity (900 s) never let the leaf expire at any
+start offset, but a 1199 s outage (just under one third) starting
+exactly at the renewal point ends one second before expiry and the
+capped backoff does not retry until 10 s after expiry (attempt
+schedule from the renewal point: 2400, 2410, 2430, 2470, 2550, 2710,
+3010, 3310, then 3610). The bound the sweep asserts instead: any
+outage ending at or before t=3310 s, the last backoff attempt before
+expiry, never lets the leaf expire -- for an outage starting at the
+renewal point that is 910 s, about a quarter of validity. The worst
+gap at or under one third of validity is 10 s; over one third it
+grows with the outage (610 s at half of validity). A planner
+misconfigured to renew only at expiry is caught by the same sweep
+(expired even with no outage), so the zero rows are not vacuous.
+Whether to shorten the backoff cap, renew earlier, or accept a
+worst-case 10 s expired window at this leaf lifetime is a planner
+decision this measurement informs but does not make (changing
+planner defaults was out of scope for fleetr-sim#20).
+
+Hypothesis: these numbers carry over to a real deployment only if
+real API outages are clean windows (every request inside fails,
+every request outside succeeds) and the agent shell polls the
+planner at about the modelled cadence with negligible request
+latency. Verification method: against a real server, kill the CSR
+endpoint for a third of a short-lived leaf's validity starting at
+its renewal point and check whether the Pod serves with an expired
+leaf, and for how long.
