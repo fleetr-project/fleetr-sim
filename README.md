@@ -124,3 +124,45 @@ or correlated errors would false-breach more at every window.
 Verification method: replay the same sweep against recorded
 production-shaped traffic once a metrics producer exists, and compare
 the table cell by cell.
+
+## Evacuation false-action measurement
+
+`tests/evacuation_sweep.rs` measures `fleetr_ctrl::plan_evacuation` at
+the default `EvacuateConfig`, the fault-injection measurement the
+defaults in fleetr-ctrl#35 name as their verification. Seeded synthetic
+Node-condition traces (500 seeds per scenario, 600 one-second ticks per
+seed, `EvacuateState` threaded tick to tick) cover healthy flapping
+near the threshold, a sustained disk-error failure with lease renewals
+stopped, each signal alone, and coincident transient signals. Run
+`cargo test --test evacuation_sweep -- --nocapture` for the table.
+
+Headline numbers (measured on these synthetic traces):
+
+- Healthy flapping (one noisy subsystem at a time, lease renewals
+  jittered to every 5-20s against the 10s TTL): 0/500 seeds
+  false-evacuated, peak score 68 against the 70 threshold, with 8,565
+  of 300,000 ticks scoring 60 or more. The margin at the observed peak
+  is 2 points.
+- Sustained disk-error failure with lease renewals stopped: 500/500
+  seeds latched, detection delay 17-21 ticks (mean 19.04) from onset,
+  inside the stated 21-tick bound. Detection waits for lease delay to
+  accrue: disk-error alone is 50 points, under the threshold.
+- Single signals never evacuate at the defaults: sustained disk-error
+  with a fresh lease peaks at 50 (0/500 latched) and lease delay alone
+  caps at 40 (0/500 latched).
+- Coincident transients (disk-error and memory-pressure each true
+  independently on 10% of ticks, fresh lease, no sustained failure):
+  500/500 seeds false-evacuated, 3,496 latch transitions. A single
+  tick with both signals true scores 80 and latches; the planner has
+  no persistence requirement, so transient coincidence is the
+  false-evacuation path the defaults leave open; the tuning decision
+  is tracked as fleetr-project/fleetr-ctrl#74.
+- Hysteresis holds as specified: a latched Node whose score flaps
+  inside the 40-69 band stays latched on every tick, and unlatches
+  only below the 40 clear threshold.
+
+Hypothesis: these rates carry over to a real cluster only if real
+condition flapping matches these traces (burst lengths, duty cycles,
+lease jitter, signal independence). Verification method: replay the
+same sweep against recorded Node-condition and lease traces once the
+server loop wires evacuation in, and compare scenario by scenario.
