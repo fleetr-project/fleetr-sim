@@ -226,3 +226,86 @@ latency. Verification method: against a real server, kill the CSR
 endpoint for a third of a short-lived leaf's validity starting at
 its renewal point and check whether the Pod serves with an expired
 leaf, and for how long.
+
+## Revocation propagation measurement
+
+`tests/revocation_sweep.rs` measures how long a revoked Pod/Service
+leaf stays usable as a function of the agent's revoked-serial fetch
+cadence and an API outage, against the one-hour leaf validity bound
+(revocation distribution, fleetr-pki `docs/pod-mtls.md` child issue
+5). The agent-side fetch planner (fleetr-agent#83) is not on
+fleetr-agent main yet, so the sweep models its stated shape
+directly instead of driving it: fetch every cadence interval, on
+failure retry after a backoff of 10 s doubling to a 300 s cap (the
+cert planner's shape), reset on success. One leaf issued at t=0
+(expiry t=3600 s) is revoked at a seeded uniform offset inside its
+validity, the agent's first fetch is at a seeded uniform phase, and
+for a nonzero outage the window is placed so the revocation lands
+at a seeded uniform point inside it -- the revocation is recorded
+server-side while this agent cannot reach the API. The first
+successful fetch at or after the revocation enforces it; a run
+counts as after-expiry when enforcement lands at or after expiry.
+500 seeds per cell, the same seeds in every cell. Run
+`cargo test --test revocation_sweep -- --nocapture` for the table.
+
+Measured (500 seeds per row):
+
+```text
+cadence_s  outage_s  runs  worst_delay_s  mean_delay_s  after_expiry  after_expiry_frac
+       10         0   500              9           4.8             1              0.002
+       10       600   500            618         335.5            50              0.100
+       10      1200   500           1217         685.3           103              0.206
+       10      1800   500           1818        1047.9           140              0.280
+       30         0   500             29          15.0             3              0.006
+       30       600   500            637         345.0            50              0.100
+       30      1200   500           1237         694.9           103              0.206
+       30      1800   500           1837        1057.7           140              0.280
+       60         0   500             59          29.9             4              0.008
+       60       600   500            667         360.5            51              0.102
+       60      1200   500           1267         710.0           104              0.208
+       60      1800   500           1867        1073.0           143              0.286
+      300         0   500            299         150.0             29              0.058
+      300       600   500            875         472.6            68              0.136
+      300      1200   500           1471         821.8           118              0.236
+      300      1800   500           2047        1184.8           159              0.318
+```
+
+The bound the sweep asserts in every cell: delay is at most
+outage + max(cadence, backoff cap), because attempts are spaced at
+most that far apart and the outage ends at most its length after
+the revocation. With no outage that is the cadence bound (worst
+delay 59 s at the 60 s cadence, mean 29.9 s, about half the
+cadence); a revocation issued at least the bound before expiry is
+therefore always enforced before expiry, and after-expiry runs
+come only from revocations inside that last window. At the 60 s
+cadence a third-of-validity outage keeps the worst sampled delay
+at 1267 s against the 1500 s bound, so a revocation issued in the
+first 2100 s of validity always beats expiry even then.
+
+Cadence choice matters mainly without an outage, and at the loose
+end. Under a third-of-validity outage, tightening 60 s to 10 s
+buys only about 25 s of mean delay (710.0 s to 685.3 s) because
+the remaining outage and the backoff schedule dominate; loosening
+to 300 s costs about 112 s of mean delay under the same outage
+and, with no outage, leaves a revoked leaf usable for a mean of
+150 s with 5.8% of revocations outliving the leaf. The
+after-expiry fraction tracks mean delay over validity (a
+revocation uniformly placed in validity outlives the leaf roughly
+when it lands within one delay of expiry), so no cadence makes
+late-validity revocations beat expiry during a long outage; the
+one-hour validity itself is the backstop there. A cadence longer
+than validity is caught by the same sweep (worst no-outage delay
+far over 300 s, revocations outliving the leaf with no outage), so
+the small-delay rows are not vacuous.
+
+Hypothesis: these numbers carry over to a real deployment only if
+real API outages are clean windows (every fetch inside fails,
+every fetch outside succeeds), request latency is negligible
+against the cadence, and the landed planner keeps the modelled
+cadence/backoff shape. The uniform-inside-the-outage placement is
+pessimistic for revocations issued before an outage starts, which
+enforce within one cadence. Verification method: when
+fleetr-agent#83 lands, drive the real planner through the same
+seeded cells and compare the table; against a real server, revoke
+a leaf during an API outage of a third of its validity and check
+the enforcement delay against the 1500 s bound.
